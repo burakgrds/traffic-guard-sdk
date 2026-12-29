@@ -30,10 +30,30 @@ fn main() -> Result<(), GuardError> {
 
 Build the engine once and share it: it is `Send + Sync`.
 
+If the body arrives in chunks, inspect it without storing it:
+
+```rust
+use guard_core::{GuardEngine, GuardError, HttpMessage, HttpResponse};
+
+fn main() -> Result<(), GuardError> {
+    let engine = GuardEngine::builder().with_default_rules().build()?;
+    let head = HttpMessage::Response(HttpResponse::new(200, &[], b""));
+
+    let mut stream = engine.inspect_stream(&head);
+    stream.feed(b"const key = 'AKIAIOSF");
+    stream.feed(b"ODNN7EXAMPLE';");
+
+    let report = stream.finish();
+    assert_eq!(report.findings().len(), 3); // two headers and one key
+    Ok(())
+}
+```
+
 ## What to know before relying on it
 
 - **Check `report.is_complete()`.** Only the first 1 MiB of a body is inspected by
-  default, and a rule can fail. An empty list of findings is not enough.
+  default, or 16 MiB of a stream, and a rule can fail. An empty list of findings
+  is not enough.
 - **Decompress bodies first.** Compressed or encoded content is not decoded.
 - **Secrets are found by pattern.** Unknown formats are missed, and some matches
   are false alarms.

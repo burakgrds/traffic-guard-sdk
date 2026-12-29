@@ -74,6 +74,13 @@ impl Findings {
         }
     }
 
+    /// Groups the findings by origin. `origins` holds one per finding.
+    pub(crate) fn sort_by_origin(&mut self, origins: &[usize]) {
+        let mut items: Vec<_> = origins.iter().zip(self.items.drain(..)).collect();
+        items.sort_by_key(|(origin, _)| **origin);
+        self.items = items.into_iter().map(|(_, finding)| finding).collect();
+    }
+
     /// Consumes the collector and returns the findings.
     #[must_use]
     pub fn into_vec(self) -> Vec<SecurityFinding> {

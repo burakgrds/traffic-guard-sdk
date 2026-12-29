@@ -7,14 +7,16 @@
 //!   message never copies its body.
 //! - **Output:** [`SecurityFinding`] owns its data and carries only
 //!   [`Redacted`] evidence, so it can outlive the message and be logged.
-//! - **Extension:** implement [`Rule`] to add your own checks.
+//! - **Extension:** implement [`Rule`] to add your own checks, or
+//!   [`BodyScanner`] if they need only the body.
 //!
 //! A finding is not an error: a rule that detects a problem still returns
 //! `Ok(())`. [`GuardError`] means that the engine could not be built or that a
 //! rule itself failed.
 //!
 //! [`GuardEngine`] runs a set of rules over each message. [`SecretLeaks`] and
-//! [`SecurityHeaders`] are built in.
+//! [`SecurityHeaders`] are built in. [`StreamInspector`] does the same for a body
+//! that arrives in chunks.
 //!
 //! # Example
 //!
@@ -100,18 +102,22 @@
 //!   There is no `Deserialize`, because it would allow unmasked text to enter
 //!   [`Redacted`].
 
+mod body_scanner;
 mod engine;
 mod error;
 mod finding;
 mod findings;
 mod message;
+mod prefilter;
 mod redacted;
 mod report;
 mod rule;
 mod rules;
 #[cfg(feature = "serde")]
 mod serialize;
+mod stream;
 
+pub use body_scanner::{BodyFindingDraft, BodyFindingSink, BodyScanner, OverlapRequirement};
 pub use engine::{GuardEngine, GuardEngineBuilder, Masking};
 pub use error::GuardError;
 pub use finding::{FindingKind, Location, RuleId, SecurityFinding, Severity};
@@ -121,6 +127,7 @@ pub use redacted::Redacted;
 pub use report::InspectionReport;
 pub use rule::Rule;
 pub use rules::{SecretLeaks, SecurityHeaders};
+pub use stream::StreamInspector;
 
 // Compiles and runs the examples in the README.
 #[cfg(doctest)]

@@ -1,4 +1,4 @@
-use crate::{Findings, GuardError, HttpMessage, RuleId};
+use crate::{BodyScanner, Findings, GuardError, HttpMessage, RuleId};
 
 /// A security check that can be run against any message.
 ///
@@ -47,4 +47,21 @@ pub trait Rule: Send + Sync {
     /// Findings pushed before the failure are kept.
     fn inspect(&self, message: &HttpMessage<'_>, findings: &mut Findings)
     -> Result<(), GuardError>;
+
+    /// Returns the scanner that inspects the body on behalf of this rule, if
+    /// there is one.
+    ///
+    /// By default there is none, and [`inspect`](Self::inspect) receives the
+    /// whole message. If there is one, [`GuardEngine`](crate::GuardEngine) calls
+    /// `inspect` with an empty body and gives the body to the scanner. The
+    /// findings of both carry the identifier of this rule.
+    ///
+    /// Without a scanner, a rule never sees the body of a stream; see
+    /// [`StreamInspector`](crate::StreamInspector).
+    ///
+    /// `inspect` should still handle the body, for callers that use the rule
+    /// without an engine.
+    fn body_scanner(&self) -> Option<&dyn BodyScanner> {
+        None
+    }
 }
