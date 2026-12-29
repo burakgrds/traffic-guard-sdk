@@ -19,16 +19,23 @@ all-features = true
 serde = ["dep:serde"]
 
 [dependencies]
+aho-corasick.workspace = true
 regex.workspace = true
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
 serde_json.workspace = true
 
 [[example]]
 name = "json_report"
 required-features = ["serde"]
+
+[[bench]]
+name = "core_scan"
+harness = false
 
 [[test]]
 name = "serde"

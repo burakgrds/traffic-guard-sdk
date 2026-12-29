@@ -192,6 +192,28 @@ fn misconfiguration_is_an_error() {
 }
 
 #[test]
+fn stream_settings_are_stored_and_do_not_affect_inspect() {
+    let default = GuardEngine::builder().with_default_rules().build().unwrap();
+    let output = format!("{default:?}");
+    assert!(output.contains("max_overlap_bytes: 4096"), "{output}");
+    assert!(output.contains("max_stream_bytes: 16777216"), "{output}");
+
+    let engine = GuardEngine::builder()
+        .with_default_rules()
+        .max_overlap_bytes(0)
+        .max_stream_bytes(1)
+        .build()
+        .unwrap();
+    let output = format!("{engine:?}");
+    assert!(output.contains("max_overlap_bytes: 0"), "{output}");
+    assert!(output.contains("max_stream_bytes: 1,"), "{output}");
+
+    let report = engine.inspect(&post(KEY.as_bytes()));
+    assert_eq!(report.findings().len(), 1);
+    assert!(report.is_complete());
+}
+
+#[test]
 fn engine_can_be_shared_between_threads() {
     fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<GuardEngine>();

@@ -1,13 +1,22 @@
-use std::{borrow::Cow, cmp::Reverse, ops::Range};
+use std::{borrow::Cow, cmp::Reverse, error::Error, fmt, ops::Range};
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use regex::bytes::Regex;
 
 use crate::{
-    FindingKind, Findings, GuardError, HttpMessage, Location, Redacted, Rule, RuleId,
-    SecurityFinding, Severity,
+    BodyFindingDraft, BodyFindingSink, BodyScanner, FindingKind, Findings, GuardError, HttpMessage,
+    Location, OverlapRequirement, Redacted, Rule, RuleId, SecurityFinding, Severity,
 };
 
 const ID: RuleId = RuleId::from_static("core.secret-leak");
+
+struct Pattern {
+    label: &'static str,
+    regex: &'static str,
+    /// Every match contains at least one of these, in this exact case. Empty if
+    /// the pattern ignores case, and then it always runs.
+    literals: &'static [&'static [u8]],
+}
 
 /// Patterns for secrets, matched against raw bytes.
 ///
@@ -20,30 +29,113 @@ const ID: RuleId = RuleId::from_static("core.secret-leak");
 ///
 /// Specific patterns come first: when two match the same bytes, the earlier one
 /// provides the label.
-const PATTERNS: &[(&str, &str)] = &[
+const PATTERNS: &[Pattern] = &[
     // base64url of `{"` starts with `eyJ`. The signature may be empty.
-    (
-        "jwt",
-        r"(?-u)\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*",
-    ),
-    ("aws-access-key", r"(?-u)\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
-    ("github-token", r"(?-u)\bgh[pousr]_[A-Za-z0-9]{36,}"),
-    ("github-token", r"(?-u)\bgithub_pat_[A-Za-z0-9_]{22,}"),
-    ("google-api-key", r"(?-u)\bAIza[A-Za-z0-9_-]{35}"),
-    ("slack-token", r"(?-u)\bxox[abprs]-[A-Za-z0-9-]{10,}"),
-    ("stripe-key", r"(?-u)\b[rs]k_live_[A-Za-z0-9]{16,}"),
+    Pattern {
+        label: "jwt",
+        regex: r"(?-u)\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*",
+        literals: &[b"eyJ"],
+    },
+    Pattern {
+        label: "aws-access-key",
+        regex: r"(?-u)\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+        literals: &[b"AKIA", b"ASIA"],
+    },
+    Pattern {
+        label: "github-token",
+        regex: r"(?-u)\bgh[pousr]_[A-Za-z0-9]{36,}",
+        literals: &[b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"],
+    },
+    Pattern {
+        label: "github-token",
+        regex: r"(?-u)\bgithub_pat_[A-Za-z0-9_]{22,}",
+        literals: &[b"github_pat_"],
+    },
+    Pattern {
+        label: "google-api-key",
+        regex: r"(?-u)\bAIza[A-Za-z0-9_-]{35}",
+        literals: &[b"AIza"],
+    },
+    Pattern {
+        label: "slack-token",
+        regex: r"(?-u)\bxox[abprs]-[A-Za-z0-9-]{10,}",
+        literals: &[b"xoxa-", b"xoxb-", b"xoxp-", b"xoxr-", b"xoxs-"],
+    },
+    Pattern {
+        label: "stripe-key",
+        regex: r"(?-u)\b[rs]k_live_[A-Za-z0-9]{16,}",
+        literals: &[b"rk_live_", b"sk_live_"],
+    },
     // Used by several AI providers.
-    ("sk-api-key", r"(?-u)\b(sk-[A-Za-z0-9_-]{20,})"),
-    (
-        "bearer-token",
-        r"(?i-u)\bbearer(?: +|\+|%20)([A-Za-z0-9._~+/-]{16,}=*)",
-    ),
+    Pattern {
+        label: "sk-api-key",
+        regex: r"(?-u)\b(sk-[A-Za-z0-9_-]{20,})",
+        literals: &[b"sk-"],
+    },
+    Pattern {
+        label: "bearer-token",
+        regex: r"(?i-u)\bbearer(?: +|\+|%20)([A-Za-z0-9._~+/-]{16,}=*)",
+        literals: &[],
+    },
     // `api_key=...`, `"apiKey": "..."` and similar
-    (
-        "generic-secret",
-        r#"(?i-u)(?:api[_-]?key|client[_-]?secret|secret[_-]?key|access[_-]?token)["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{16,})"#,
-    ),
+    Pattern {
+        label: "generic-secret",
+        regex: r#"(?i-u)(?:api[_-]?key|client[_-]?secret|secret[_-]?key|access[_-]?token)["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{16,})"#,
+        literals: &[],
+    },
 ];
+
+#[derive(Clone)]
+struct CompiledPattern {
+    label: &'static str,
+    regex: Regex,
+    has_literals: bool,
+}
+
+/// The words that the `generic-secret` pattern looks for, in lower case.
+const KEYWORDS: &[&[u8]] = &[
+    b"apikey",
+    b"api_key",
+    b"api-key",
+    b"clientsecret",
+    b"client_secret",
+    b"client-secret",
+    b"secretkey",
+    b"secret_key",
+    b"secret-key",
+    b"accesstoken",
+    b"access_token",
+    b"access-token",
+];
+
+const BEARER: &[u8] = b"bearer";
+
+/// Splits off the longest end that consists of matching bytes only.
+fn split_end(bytes: &[u8], matches: impl Fn(&u8) -> bool) -> (&[u8], &[u8]) {
+    let start = bytes
+        .iter()
+        .rposition(|byte| !matches(byte))
+        .map_or(0, |last| last + 1);
+    bytes.split_at(start)
+}
+
+fn ends_with_ignore_case(bytes: &[u8], suffix: &[u8]) -> bool {
+    bytes
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| bytes.get(start..))
+        .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
+}
+
+/// One secret in a haystack.
+#[derive(Debug, PartialEq, Eq)]
+struct SecretMatch {
+    label: &'static str,
+    /// The secret itself.
+    span: Range<usize>,
+    /// The secret and the words it was recognized by.
+    context: Range<usize>,
+}
 
 /// Reports API keys, JWTs and bearer tokens in the URL, headers and body.
 ///
@@ -70,10 +162,12 @@ const PATTERNS: &[(&str, &str)] = &[
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SecretLeaks {
     id: RuleId,
-    patterns: Vec<(&'static str, Regex)>,
+    patterns: Vec<CompiledPattern>,
+    /// Finds the literals of all patterns in one pass.
+    literals: AhoCorasick,
     allowed_request_headers: Vec<Cow<'static, str>>,
 }
 
@@ -84,17 +178,33 @@ impl SecretLeaks {
     ///
     /// Returns [`GuardError::Rule`] if a pattern cannot be compiled.
     pub fn new() -> Result<Self, GuardError> {
+        Self::compile().map_err(|source| GuardError::Rule {
+            rule_id: ID,
+            source,
+        })
+    }
+
+    fn compile() -> Result<Self, Box<dyn Error + Send + Sync>> {
         let patterns = PATTERNS
             .iter()
-            .map(|&(label, pattern)| Ok((label, Regex::new(pattern)?)))
-            .collect::<Result<_, _>>()
-            .map_err(|error: regex::Error| GuardError::Rule {
-                rule_id: ID,
-                source: Box::new(error),
-            })?;
+            .map(|pattern| {
+                Ok(CompiledPattern {
+                    label: pattern.label,
+                    regex: Regex::new(pattern.regex)?,
+                    has_literals: !pattern.literals.is_empty(),
+                })
+            })
+            .collect::<Result<_, regex::Error>>()?;
+        // Only a case-sensitive, leftmost search is vectorized. Ignoring case or
+        // using the default match kind makes it several times slower than the
+        // patterns it is meant to save.
+        let literals = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(PATTERNS.iter().flat_map(|pattern| pattern.literals))?;
         Ok(Self {
             id: ID,
             patterns,
+            literals,
             allowed_request_headers: vec!["Authorization".into(), "Cookie".into()],
         })
     }
@@ -115,39 +225,104 @@ impl SecretLeaks {
         self
     }
 
-    /// Returns the label and position of each secret in `haystack`, in order
-    /// and without overlaps.
-    fn find(&self, haystack: &[u8]) -> Vec<(&'static str, Range<usize>)> {
-        let mut matches: Vec<(usize, Range<usize>)> = Vec::new();
-        for (priority, (_, pattern)) in self.patterns.iter().enumerate() {
-            for captures in pattern.captures_iter(haystack) {
+    /// Returns where a secret may start that is not complete at the end of
+    /// `window`. It looks at the end only and errs on the side of a result.
+    fn partial_secret_start(&self, window: &[u8]) -> Option<usize> {
+        let is_token = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+        let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+        let is_space = |byte: &u8| byte.is_ascii_whitespace() || *byte == b'\x0B';
+
+        // A known prefix, and nothing after it that would end the secret.
+        let (before, run) = split_end(window, |byte| is_token(byte) || *byte == b'.');
+        let known = self
+            .literals
+            .find_iter(run)
+            .map(|literal| before.len() + literal.start())
+            .find(|start| {
+                let previous = start.checked_sub(1).and_then(|index| window.get(index));
+                !previous.is_some_and(is_word)
+            });
+
+        // `api_key = "abc`
+        let (before, _) = split_end(window, is_token);
+        let (name, separator) = split_end(before, |byte| {
+            is_space(byte) || matches!(byte, b'"' | b'\'' | b':' | b'=')
+        });
+        let assigned = KEYWORDS
+            .iter()
+            .find(|keyword| !separator.is_empty() && ends_with_ignore_case(name, keyword))
+            .map(|keyword| name.len() - keyword.len());
+
+        // `Bearer   abc`, `bearer%20abc` or `bearer+abc`
+        let (before, run) = split_end(window, |byte| {
+            is_token(byte) || matches!(byte, b'.' | b'~' | b'+' | b'/' | b'%')
+        });
+        let (scheme, spaces) = split_end(before, |byte| *byte == b' ');
+        let bearer = if !spaces.is_empty() && ends_with_ignore_case(scheme, BEARER) {
+            Some(scheme.len() - BEARER.len())
+        } else {
+            run.windows(BEARER.len() + 1)
+                .position(|bytes| {
+                    bytes.split_last().is_some_and(|(separator, word)| {
+                        matches!(separator, b'+' | b'%') && word.eq_ignore_ascii_case(BEARER)
+                    })
+                })
+                .map(|start| before.len() + start)
+        };
+
+        [known, assigned, bearer].into_iter().flatten().min()
+    }
+
+    /// Returns the secrets in `haystack`, in order and without overlaps.
+    fn find_secrets(&self, haystack: &[u8]) -> Vec<SecretMatch> {
+        self.find_with(haystack, self.literals.is_match(haystack))
+    }
+
+    /// Skips the patterns that have literals unless `is_literal_present`.
+    fn find_with(&self, haystack: &[u8], is_literal_present: bool) -> Vec<SecretMatch> {
+        let mut matches: Vec<(usize, SecretMatch)> = Vec::new();
+        for (priority, pattern) in self.patterns.iter().enumerate() {
+            if pattern.has_literals && !is_literal_present {
+                continue;
+            }
+            let label = pattern.label;
+            for captures in pattern.regex.captures_iter(haystack) {
+                let Some(whole) = captures.get(0) else {
+                    continue;
+                };
                 let span = match captures.get(1) {
                     Some(secret) if secret.as_bytes().iter().any(u8::is_ascii_digit) => {
                         secret.range()
                     }
                     Some(_) => continue,
-                    None => match captures.get(0) {
-                        Some(whole) => whole.range(),
-                        None => continue,
-                    },
+                    None => whole.range(),
                 };
-                matches.push((priority, span));
+                let context = whole.range();
+                matches.push((
+                    priority,
+                    SecretMatch {
+                        label,
+                        span,
+                        context,
+                    },
+                ));
             }
         }
 
         // One secret can match several patterns, such as a JWT used as a
         // bearer token. Keep the longest match at the earliest position.
-        matches.sort_unstable_by_key(|(priority, span)| (span.start, Reverse(span.end), *priority));
+        matches.sort_unstable_by_key(|(priority, found)| {
+            (found.span.start, Reverse(found.span.end), *priority)
+        });
         let mut covered_to = 0;
         matches
             .into_iter()
-            .filter_map(|(priority, span)| {
-                if span.start < covered_to {
+            .filter_map(|(_, found)| {
+                if found.span.start < covered_to {
                     return None;
                 }
-                covered_to = span.end;
-                let (label, _) = self.patterns.get(priority)?;
-                Some((*label, span))
+                covered_to = found.span.end;
+                Some(found)
             })
             .collect()
     }
@@ -161,7 +336,7 @@ impl SecretLeaks {
         if findings.is_truncated() {
             return;
         }
-        for (label, span) in self.find(haystack) {
+        for SecretMatch { label, span, .. } in self.find_secrets(haystack) {
             let Some(secret) = haystack.get(span.clone()) else {
                 continue;
             };
@@ -179,6 +354,16 @@ impl SecretLeaks {
                 return;
             }
         }
+    }
+}
+
+// The automaton would print its whole state table.
+impl fmt::Debug for SecretLeaks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretLeaks")
+            .field("id", &self.id)
+            .field("allowed_request_headers", &self.allowed_request_headers)
+            .finish_non_exhaustive()
     }
 }
 
@@ -215,7 +400,45 @@ impl Rule for SecretLeaks {
                 name: header.name.to_owned(),
             });
         }
-        self.report(message.body(), findings, |span| Location::Body { span });
+        let body = message.body();
+        self.scan_window(body, &mut BodyFindingSink::new(&self.id, body, findings))
+    }
+
+    fn body_scanner(&self) -> Option<&dyn BodyScanner> {
+        Some(self)
+    }
+}
+
+impl BodyScanner for SecretLeaks {
+    fn id(&self) -> &RuleId {
+        &self.id
+    }
+
+    fn overlap_requirement(&self) -> OverlapRequirement {
+        // Most tokens have a minimum length but no maximum.
+        OverlapRequirement::Unbounded
+    }
+
+    // No `prefilter_literals`: the rule has a faster filter of its own.
+
+    fn scan_window(&self, window: &[u8], sink: &mut BodyFindingSink<'_>) -> Result<(), GuardError> {
+        if sink.is_truncated() {
+            return Ok(());
+        }
+        if sink.has_next_window() {
+            if let Some(start) = self.partial_secret_start(window) {
+                sink.record_partial(start);
+            }
+        }
+        for found in self.find_secrets(window) {
+            let draft = BodyFindingDraft::new(FindingKind::SecretLeak, Severity::High)
+                .with_label(found.label)
+                .with_context(found.context);
+            sink.record(found.span, draft);
+            if sink.is_truncated() {
+                break;
+            }
+        }
         Ok(())
     }
 }
@@ -227,6 +450,16 @@ mod tests {
 
     const AWS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
     const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl";
+
+    impl SecretLeaks {
+        /// Returns the label and position of each secret.
+        fn find(&self, haystack: &[u8]) -> Vec<(&'static str, Range<usize>)> {
+            self.find_secrets(haystack)
+                .into_iter()
+                .map(|found| (found.label, found.span))
+                .collect()
+        }
+    }
 
     /// Returns the secrets found in `text`.
     fn secrets(text: &str) -> Vec<&str> {
@@ -382,5 +615,145 @@ mod tests {
             .allow_request_header("X-Api-Key");
         assert_eq!(is_reported(&rule, "x-api-key"), (false, true));
         assert_eq!(is_reported(&rule, "authorization"), (false, true));
+    }
+
+    #[test]
+    fn context_covers_the_words_before_the_secret() {
+        let rule = SecretLeaks::new().unwrap();
+        let context = |text: &str| rule.find_secrets(text.as_bytes())[0].context.clone();
+
+        assert_eq!(context("a Bearer abcdef1234567890 b"), 2..25);
+        assert_eq!(context("?api_key=abcdef1234567890"), 1..25);
+        assert_eq!(context(&format!("k {AWS_KEY}")), 2..22);
+    }
+
+    /// Joins random fragments of secrets, so that near misses are common.
+    #[test]
+    fn every_match_contains_a_literal_of_its_pattern() {
+        const FRAGMENTS: &[&str] = &[
+            "eyJhbGciOi.",
+            "eyJ",
+            "eYj",
+            "hbGciOi",
+            ".",
+            "AKIA",
+            "asia",
+            "ASIA",
+            "IOSFODNN7EXAMPLE",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "GHP_",
+            "github_pat_",
+            "AIza",
+            "aiza",
+            "xoxa-",
+            "xoxb-",
+            "xoxp-",
+            "xoxr-",
+            "xoxs-",
+            "sk_live_",
+            "rk_live_",
+            "sk-",
+            "SK-",
+            "Bearer",
+            "bEARER",
+            "%20",
+            "+",
+            " ",
+            "api",
+            "API",
+            "client",
+            "secret",
+            "Secret",
+            "access",
+            "token",
+            "key",
+            "Key",
+            "_",
+            "-",
+            "=",
+            ":",
+            "\"",
+            "'",
+            "a1",
+            "a1b2c3d4e5f6a7b8c9d0",
+            "\n",
+            "\u{212A}",
+        ];
+        let regexes: Vec<_> = PATTERNS
+            .iter()
+            .map(|pattern| Regex::new(pattern.regex).unwrap())
+            .collect();
+        let mut matches = vec![0; PATTERNS.len()];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..24 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                text.push_str(FRAGMENTS[(state % FRAGMENTS.len() as u64) as usize]);
+            }
+            for (index, (pattern, regex)) in PATTERNS.iter().zip(&regexes).enumerate() {
+                for found in regex.find_iter(text.as_bytes()) {
+                    matches[index] += 1;
+                    let has_literal = pattern.literals.iter().any(|literal| {
+                        found
+                            .as_bytes()
+                            .windows(literal.len())
+                            .any(|bytes| bytes == *literal)
+                    });
+                    assert!(has_literal || pattern.literals.is_empty(), "{text}");
+                }
+            }
+        }
+        // Otherwise the test would prove nothing about some pattern.
+        assert!(matches.iter().all(|&count| count > 0), "{matches:?}");
+    }
+
+    #[test]
+    fn patterns_that_ignore_case_run_without_any_literal() {
+        let rule = SecretLeaks::new().unwrap();
+        for text in ["BEARER abcdef1234567890", "Api-Key=abcdef1234567890"] {
+            assert!(!rule.literals.is_match(text));
+            assert_eq!(secrets(text), ["abcdef1234567890"], "{text}");
+        }
+    }
+
+    #[test]
+    fn recognizes_secrets_that_are_not_complete_yet() {
+        let rule = SecretLeaks::new().unwrap();
+        for (text, start) in [
+            ("a eyJhbGciOi", Some(2)),
+            ("a eyJhbGciOi.eyJzdWI", Some(2)),
+            ("eyJhbGciOi.", Some(0)),
+            ("a=eyJhbGciOi.eyJzdWI", Some(2)),
+            ("x Bearer    ", Some(2)),
+            ("x BEARER    abc", Some(2)),
+            ("{\"apiKey\"  :  \"", Some(2)),
+            ("MY_SECRET_KEY = \x0B\n ab", Some(3)),
+            // The earliest one counts.
+            ("api_key=eyJhbGciOi", Some(0)),
+            ("a sk-abcdef", Some(2)),
+            ("a bearer+abc", Some(2)),
+            ("a bearer%20abc", Some(2)),
+            ("", None),
+            ("eyJhbGciOi.eyJzdWI and more", None),
+            ("xeyJhbGciOi", None),
+            ("bearer", None),
+            ("api_key", None),
+            ("some   spaces   ", None),
+            ("aGVsbG8+/d29ybGQ", None),
+        ] {
+            assert_eq!(rule.partial_secret_start(text.as_bytes()), start, "{text}");
+        }
+    }
+
+    #[test]
+    fn debug_is_short() {
+        assert!(format!("{:?}", SecretLeaks::new().unwrap()).len() < 200);
     }
 }
