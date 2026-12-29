@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/guard-bindings", "crates/guard-core", "crates/guard-http"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/burakgrds/traffic-guard-sdk"
+publish = false
+
+[workspace.dependencies]
+guard-core = { path = "crates/guard-core", version = "0.1.0" }
+
+bytes = "1"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = "1"
+hyper-util = "0.1"
+pin-project-lite = "0.2"
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
+serde = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"
+thiserror = "2"
+tokio = "1"
+tower = { version = "0.5", default-features = false }
+tower-layer = "0.3"
+tower-service = "0.3"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

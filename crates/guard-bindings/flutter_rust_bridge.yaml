@@ -1,0 +1,7 @@
+rust_root: ./
+rust_input: crate::api
+rust_output: src/frb_generated.rs
+dart_root: dart
+dart_output: dart/lib/src/generated
+dart_entrypoint_class_name: RustLib
+web: false

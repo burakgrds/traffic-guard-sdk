@@ -1,0 +1,84 @@
+# guard-http
+
+`tower` middleware that finds leaked secrets and missing security headers in live
+HTTP traffic. It connects [`guard-core`](../guard-core/README.md) to any service
+that uses the `http` types, such as one built with axum or hyper.
+
+## Usage
+
+```rust
+use guard_core::{GuardEngine, GuardError};
+use guard_http::{GuardEvent, GuardLayer};
+
+fn guard() -> Result<GuardLayer, GuardError> {
+    let engine = GuardEngine::builder().with_default_rules().build()?;
+    Ok(GuardLayer::new(engine, |event: GuardEvent| {
+        for finding in event.report.findings() {
+            eprintln!("{} {:?}: {finding:?}", event.method, event.direction);
+        }
+    }))
+}
+```
+
+Add the layer to your service with `tower::ServiceBuilder` or your framework's
+own method, such as `Router::layer` in axum.
+
+## What to know before relying on it
+
+- **It observes, it does not block.** Bodies are forwarded without waiting for the
+  inspection, so streaming keeps working and a leak is reported after the fact.
+- **Check `event.is_complete()`.** By default only the first 1 MiB of a body is
+  kept for inspection. `event.coverage` tells you what was missed.
+- **Compressed bodies are skipped.** Place this layer inside your compression
+  layer to see the plain body.
+- **Handlers must be quick.** They run on the task that serves the traffic.
+- **`event.uri` is not masked.** It can contain the very secret that was found.
+
+## Changing rules at run time
+
+Pass a `SharedEngine` to the layer and keep a clone. `engine.replace(new_engine)`
+takes effect for the next inspection without interrupting traffic.
+
+## Feature flags
+
+All are off by default.
+
+| Flag | Adds |
+|---|---|
+| `channel` | `channel(capacity)`: hands events to another task; drops and counts them when full |
+| `jsonl` | `write_jsonl(events, writer)`: writes the events of a channel as JSON lines |
+| `tracing` | `TracingHandler`: emits a `tracing` event for every finding |
+
+The `jsonl` and `tracing` outputs mask secrets in the path and leave out the
+query. One JSON line looks like this, wrapped here for reading:
+
+```json
+{
+  "timestamp_ms": 1798531200000,
+  "direction": "response",
+  "status": 200,
+  "method": "GET",
+  "path": "/users/…",
+  "coverage": "complete",
+  "report": { "complete": true, "findings": [] }
+}
+```
+
+`report` is shortened here; see `guard-core` for all of its fields.
+
+## Example
+
+Forward `http://127.0.0.1:8080` to a server on port 3000 and print what is found:
+
+```sh
+cargo run --example local_proxy -- 127.0.0.1:3000
+```
+
+## Minimum Rust version
+
+Rust 1.85.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
