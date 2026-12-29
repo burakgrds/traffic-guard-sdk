@@ -23,7 +23,8 @@ use crate::{
 ///   [complete](InspectionReport::is_complete).
 /// - A [`Rule`](crate::Rule) without a
 ///   [`body_scanner`](crate::Rule::body_scanner) never sees the body of a
-///   stream. The report does not tell.
+///   stream. If it [needs the body](crate::Rule::needs_body), the report is not
+///   complete either, unless the body is empty.
 ///
 /// ```
 /// use guard_core::{GuardEngine, GuardError, HttpMessage, HttpResponse, Location};
@@ -205,14 +206,14 @@ impl<'e> StreamInspector<'e> {
 
         let selected = engine.prefilter.select(window);
         for (index, check, scanner) in scanners {
-            if !selected.get(index).is_some_and(|is_selected| *is_selected) {
+            let is_unbounded = scanner.overlap_requirement() == OverlapRequirement::Unbounded;
+            // The literal of a long match may be yet to come. The scanner has to
+            // run anyway, to report where the match starts.
+            let may_go_on = is_unbounded && next_start.is_some();
+            let is_selected = selected.get(index).is_some_and(|is_selected| *is_selected);
+            if !is_selected && !may_go_on {
                 continue;
             }
-            let is_overlap_enough = match scanner.overlap_requirement() {
-                OverlapRequirement::None => true,
-                OverlapRequirement::MaxBytes(needed) => needed <= engine.overlap,
-                OverlapRequirement::Unbounded => false,
-            };
             let decided = match group {
                 Group::PerChunk => 0,
                 Group::Overlapping => self.states.get(index).map_or(0, |state| state.decided),
@@ -227,7 +228,7 @@ impl<'e> StreamInspector<'e> {
                 scanner,
                 window,
                 frame,
-                is_overlap_enough,
+                !is_unbounded,
                 &mut self.findings,
             );
             self.attribute_new_findings_to(index);
@@ -262,6 +263,15 @@ impl<'e> StreamInspector<'e> {
         }
 
         for (index, (check, state)) in self.engine.checks.iter().zip(&self.states).enumerate() {
+            if let Check::Rule(rule) = check {
+                if self.total > 0 && rule.body_scanner().is_none() && rule.needs_body() {
+                    let error = GuardError::Rule {
+                        rule_id: rule.id().clone(),
+                        source: "the rule cannot inspect the body of a stream".into(),
+                    };
+                    self.errors.push((index, error));
+                }
+            }
             if state.is_overlong {
                 let error = GuardError::Rule {
                     rule_id: check.id().clone(),
@@ -278,12 +288,13 @@ impl<'e> StreamInspector<'e> {
     }
 }
 
-// Shows how much is buffered, never what.
+// Shows how much is buffered and found, never what: the masking is applied only
+// when the stream ends.
 impl fmt::Debug for StreamInspector<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamInspector")
             .field("engine", &self.engine)
-            .field("findings", &self.findings)
+            .field("findings_len", &self.findings.as_slice().len())
             .field("errors", &self.errors)
             .field("buffer_len", &self.buffer.len())
             .field("total", &self.total)
@@ -296,16 +307,36 @@ impl fmt::Debug for StreamInspector<'_> {
 mod tests {
     use proptest::{collection::vec, prelude::*};
 
-    use crate::{GuardEngine, HttpMessage, HttpRequest};
+    use crate::{
+        BodyFindingSink, BodyScanner, GuardEngine, GuardError, HttpMessage, HttpRequest,
+        OverlapRequirement, RuleId,
+    };
+
+    /// Finds nothing, and needs the given overlap.
+    struct Silent(RuleId, usize);
+
+    impl BodyScanner for Silent {
+        fn id(&self) -> &RuleId {
+            &self.0
+        }
+
+        fn overlap_requirement(&self) -> OverlapRequirement {
+            OverlapRequirement::MaxBytes(self.1)
+        }
+
+        fn scan_window(&self, _: &[u8], _: &mut BodyFindingSink<'_>) -> Result<(), GuardError> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn buffer_stays_within_its_bound_for_any_chunks() {
         for overlap in [0, 1, 64, 300] {
             let engine = GuardEngine::builder()
-                .with_default_rules()
-                .max_overlap_bytes(overlap)
+                .body_scanner(Silent(RuleId::from_static("test.silent"), overlap))
                 .build()
                 .unwrap();
+            assert_eq!(engine.overlap, overlap);
             let head = HttpMessage::Request(HttpRequest::new("POST", "/", &[], b""));
             proptest!(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() }, |(chunks in vec(vec(any::<u8>(), 0..=512), 0..20))| {
                 let mut stream = engine.inspect_stream(&head);

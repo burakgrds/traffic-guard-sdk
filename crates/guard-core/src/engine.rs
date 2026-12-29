@@ -9,6 +9,8 @@ use crate::{
 const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_MAX_FINDINGS: usize = 1_000;
 const DEFAULT_MAX_OVERLAP_BYTES: usize = 4 * 1024;
+/// With less, even the words that secrets are recognized by can be cut apart.
+const MIN_UNBOUNDED_OVERLAP_BYTES: usize = 64;
 const DEFAULT_MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
 /// How much of a detected secret may appear in evidence.
@@ -78,8 +80,8 @@ pub struct GuardEngine {
     pub(crate) max_findings: usize,
     max_overlap_bytes: usize,
     pub(crate) max_stream_bytes: usize,
-    /// How many bytes consecutive windows of a stream share. At most
-    /// `max_overlap_bytes`, and less if the scanners need less.
+    /// How many bytes consecutive windows of a stream share: what the scanners
+    /// need, or `max_overlap_bytes` if one of them is unbounded.
     pub(crate) overlap: usize,
     masking: Masking,
 }
@@ -330,11 +332,13 @@ impl GuardEngineBuilder {
     /// to the next. The default is 4 KiB.
     ///
     /// A match longer than this can be missed when it crosses two chunks; see
-    /// [`StreamInspector`]. A stream stores up to twice as many bytes. Below 64
-    /// bytes, even the words that secrets are recognized by can be cut apart, and
-    /// then secrets are missed without notice. The
-    /// setting has no effect on [`GuardEngine::inspect`], which sees the whole
-    /// body at once.
+    /// [`StreamInspector`]. A stream stores up to twice as many bytes.
+    ///
+    /// The limit must be at least what every scanner asks for with
+    /// [`OverlapRequirement::MaxBytes`], and at least 64 if one is
+    /// [`OverlapRequirement::Unbounded`], as [`SecretLeaks`] is. Otherwise
+    /// [`build`](Self::build) fails. Beyond that, the setting has no effect on
+    /// [`GuardEngine::inspect`], which sees the whole body at once.
     pub fn max_overlap_bytes(mut self, limit: usize) -> Self {
         self.max_overlap_bytes = limit;
         self
@@ -361,7 +365,9 @@ impl GuardEngineBuilder {
     /// # Errors
     ///
     /// Returns [`GuardError::NoRules`] if no rule or body scanner was added,
-    /// [`GuardError::DuplicateRule`] if two of them have the same identifier, and
+    /// [`GuardError::DuplicateRule`] if two of them have the same identifier,
+    /// [`GuardError::OverlapTooSmall`] if
+    /// [`max_overlap_bytes`](Self::max_overlap_bytes) is too small for one, and
     /// [`GuardError::Rule`] if a built-in rule could not be created.
     pub fn build(self) -> Result<GuardEngine, GuardError> {
         let mut checks = Vec::new();
@@ -388,16 +394,26 @@ impl GuardEngineBuilder {
                 .body_scanner()
                 .map_or(&[][..], |scanner| scanner.prefilter_literals())
         }));
-        let overlap = checks
-            .iter()
-            .filter_map(Check::body_scanner)
-            .map(|scanner| match scanner.overlap_requirement() {
-                OverlapRequirement::None => 0,
-                OverlapRequirement::MaxBytes(needed) => needed.min(self.max_overlap_bytes),
-                OverlapRequirement::Unbounded => self.max_overlap_bytes,
-            })
-            .max()
-            .unwrap_or(0);
+        let limit = self.max_overlap_bytes;
+        let mut overlap = 0;
+        for check in &checks {
+            let Some(scanner) = check.body_scanner() else {
+                continue;
+            };
+            let (needed, used) = match scanner.overlap_requirement() {
+                OverlapRequirement::None => (0, 0),
+                OverlapRequirement::MaxBytes(needed) => (needed, needed),
+                OverlapRequirement::Unbounded => (MIN_UNBOUNDED_OVERLAP_BYTES, limit),
+            };
+            if needed > limit {
+                return Err(GuardError::OverlapTooSmall {
+                    rule_id: check.id().clone(),
+                    needed,
+                    limit,
+                });
+            }
+            overlap = overlap.max(used);
+        }
         Ok(GuardEngine {
             overlap,
             checks,

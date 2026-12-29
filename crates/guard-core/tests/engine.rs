@@ -200,12 +200,12 @@ fn stream_settings_are_stored_and_do_not_affect_inspect() {
 
     let engine = GuardEngine::builder()
         .with_default_rules()
-        .max_overlap_bytes(0)
+        .max_overlap_bytes(64)
         .max_stream_bytes(1)
         .build()
         .unwrap();
     let output = format!("{engine:?}");
-    assert!(output.contains("max_overlap_bytes: 0"), "{output}");
+    assert!(output.contains("max_overlap_bytes: 64"), "{output}");
     assert!(output.contains("max_stream_bytes: 1,"), "{output}");
 
     let report = engine.inspect(&post(KEY.as_bytes()));

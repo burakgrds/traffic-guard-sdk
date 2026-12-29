@@ -3,9 +3,10 @@
 use std::sync::{Arc, Mutex};
 
 use guard_core::{
-    BodyFindingDraft, BodyFindingSink, BodyScanner, FindingKind, GuardEngine, GuardEngineBuilder,
-    GuardError, Header, HttpMessage, HttpRequest, HttpResponse, InspectionReport, Location,
-    Masking, OverlapRequirement, RuleId, Severity, StreamInspector,
+    BodyFindingDraft, BodyFindingSink, BodyScanner, FindingKind, Findings, GuardEngine,
+    GuardEngineBuilder, GuardError, Header, HttpMessage, HttpRequest, HttpResponse,
+    InspectionReport, Location, Masking, OverlapRequirement, Rule, RuleId, Severity,
+    StreamInspector,
 };
 
 const KEY: &str = "AKIAIOSFODNN7EXAMPLE";
@@ -180,7 +181,7 @@ fn random_bodies_and_chunks_give_the_result_of_the_whole_body() {
 fn arbitrary_settings_and_chunks_never_panic() {
     let mut random = Random(0x1234_5678_9ABC_DEF1);
     let body = format!("{KEY} é Bearer {JWT}\u{1F511} ").repeat(20);
-    for overlap in [0, 1, 2, 19, 20, 21, usize::MAX] {
+    for overlap in [64, 65, 127, usize::MAX] {
         for limit in [0, 1, 500, usize::MAX] {
             for findings in [0, 1, 1_000] {
                 let engine = secrets()
@@ -419,6 +420,11 @@ fn debug_hides_the_buffer() {
 
     let output = format!("{stream:?}");
     assert!(output.contains("buffer_len: 20"), "{output}");
+
+    // The masking of the engine is applied only when the stream ends.
+    stream.feed(&[b' '; 9_000]);
+    let output = format!("{stream:?}");
+    assert!(output.contains("findings_len: 1"), "{output}");
     assert!(!output.contains("AKIA"), "{output}");
     assert!(!output.contains("65, 75, 73"), "{output}");
 }
@@ -458,5 +464,135 @@ fn a_false_match_at_the_start_of_a_window_does_not_hide_a_real_one() {
             !report.is_complete() || report.findings().len() == 1,
             "{size}"
         );
+    }
+}
+
+/// Finds `<<` up to the next `>>`, however far away it is.
+struct Quoted {
+    id: RuleId,
+    literals: &'static [&'static [u8]],
+}
+
+impl BodyScanner for Quoted {
+    fn id(&self) -> &RuleId {
+        &self.id
+    }
+
+    fn overlap_requirement(&self) -> OverlapRequirement {
+        OverlapRequirement::Unbounded
+    }
+
+    fn prefilter_literals(&self) -> &'static [&'static [u8]] {
+        self.literals
+    }
+
+    fn scan_window(&self, window: &[u8], sink: &mut BodyFindingSink<'_>) -> Result<(), GuardError> {
+        let find = |from: usize, mark: &[u8]| {
+            let position = window[from..].windows(2).position(|bytes| bytes == mark);
+            position.map(|position| from + position)
+        };
+        let mut from = 0;
+        while let Some(start) = find(from, b"<<") {
+            let Some(end) = find(start + 2, b">>") else {
+                sink.record_partial(start);
+                break;
+            };
+            from = end + 2;
+            let draft = BodyFindingDraft::new(FindingKind::SecretLeak, Severity::High);
+            sink.record(start..from, draft);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_long_match_is_not_missed_silently_wherever_its_literal_is() {
+    let literals: [&'static [&'static [u8]]; 3] = [&[], &[b"<<"], &[b">>"]];
+    for literals in literals {
+        let id = RuleId::from_static("test.quoted");
+        let engine = GuardEngine::builder()
+            .body_scanner(Quoted { id, literals })
+            .max_overlap_bytes(100)
+            .build()
+            .unwrap();
+        for (len, is_short) in [(20, true), (500, false)] {
+            let body = format!("{:150}<<{}>>{:400}", "", "a".repeat(len), "");
+            let whole = engine.inspect(&post(body.as_bytes()));
+            assert_eq!(whole.findings().len(), 1);
+            for size in [1, 50, 99, 100, 101, 201] {
+                let report = stream(&engine, body.as_bytes().chunks(size));
+                assert_eq!(report.is_complete(), is_short, "{literals:?} {len} {size}");
+                if is_short {
+                    assert_eq!(report.findings(), whole.findings());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_overlap_that_is_too_small_is_refused() {
+    let build = |requirement, limit| {
+        GuardEngine::builder()
+            .body_scanner(WordScanner::new("test.word", b"word", requirement))
+            .max_overlap_bytes(limit)
+            .build()
+    };
+    for (requirement, smallest) in [
+        (OverlapRequirement::None, 0),
+        (OverlapRequirement::MaxBytes(5), 5),
+        (OverlapRequirement::MaxBytes(7_000), 7_000),
+        (OverlapRequirement::Unbounded, 64),
+    ] {
+        assert!(build(requirement, smallest).is_ok(), "{requirement:?}");
+        if smallest == 0 {
+            continue;
+        }
+        let error = build(requirement, smallest - 1).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                GuardError::OverlapTooSmall { rule_id, needed, limit }
+                    if rule_id.as_str() == "test.word"
+                        && *needed == smallest
+                        && *limit == smallest - 1
+            ),
+            "{error:?}"
+        );
+    }
+    assert!(secrets().max_overlap_bytes(63).build().is_err());
+}
+
+#[test]
+fn a_rule_that_cannot_see_the_body_makes_the_report_incomplete() {
+    struct Plain {
+        id: RuleId,
+        needs_body: bool,
+    }
+
+    impl Rule for Plain {
+        fn id(&self) -> &RuleId {
+            &self.id
+        }
+
+        fn inspect(&self, _: &HttpMessage<'_>, _: &mut Findings) -> Result<(), GuardError> {
+            Ok(())
+        }
+
+        fn needs_body(&self) -> bool {
+            self.needs_body
+        }
+    }
+
+    for needs_body in [true, false] {
+        let id = RuleId::from_static("test.plain");
+        let engine = secrets().rule(Plain { id, needs_body }).build().unwrap();
+        assert!(engine.inspect(&post(b"text")).is_complete());
+        // There is nothing to miss in an empty body.
+        assert!(stream(&engine, [&b""[..]]).is_complete());
+
+        let report = stream(&engine, [&b"te"[..], b"xt"]);
+        assert_eq!(report.is_complete(), !needs_body);
+        assert_eq!(report.errors().len(), usize::from(needs_body));
     }
 }

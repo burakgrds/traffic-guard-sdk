@@ -57,11 +57,21 @@ pub trait Rule: Send + Sync {
     /// findings of both carry the identifier of this rule.
     ///
     /// Without a scanner, a rule never sees the body of a stream; see
-    /// [`StreamInspector`](crate::StreamInspector).
+    /// [`needs_body`](Self::needs_body).
     ///
     /// `inspect` should still handle the body, for callers that use the rule
     /// without an engine.
     fn body_scanner(&self) -> Option<&dyn BodyScanner> {
         None
+    }
+
+    /// Returns whether [`inspect`](Self::inspect) looks at the body.
+    ///
+    /// The default is `true`. A [`StreamInspector`](crate::StreamInspector)
+    /// cannot show the body to such a rule unless it has a
+    /// [`body_scanner`](Self::body_scanner), and marks the report as incomplete.
+    /// Return `false` if the URL and the headers are all the rule needs.
+    fn needs_body(&self) -> bool {
+        true
     }
 }
