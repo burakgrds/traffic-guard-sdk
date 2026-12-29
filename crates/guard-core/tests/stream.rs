@@ -596,3 +596,24 @@ fn a_rule_that_cannot_see_the_body_makes_the_report_incomplete() {
         assert_eq!(report.errors().len(), usize::from(needs_body));
     }
 }
+
+#[test]
+fn a_shared_stream_outlives_the_last_handle_to_its_engine() {
+    let engine = std::sync::Arc::new(secrets().build().unwrap());
+    let body = format!("key = {KEY};");
+    let whole = engine.inspect(&post(body.as_bytes()));
+
+    let mut stream = engine.inspect_stream_shared(&HEAD);
+    drop(engine);
+    let report = std::thread::spawn(move || {
+        for chunk in body.as_bytes().chunks(7) {
+            stream.feed(chunk);
+        }
+        stream.finish()
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(whole.findings().len(), 1);
+    assert_same(&report, &whole, "shared");
+}

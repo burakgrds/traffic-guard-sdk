@@ -27,8 +27,13 @@ own method, such as `Router::layer` in axum.
 
 - **It observes, it does not block.** Bodies are forwarded without waiting for the
   inspection, so streaming keeps working and a leak is reported after the fact.
-- **Check `event.is_complete()`.** By default only the first 1 MiB of a body is
-  kept for inspection. `event.coverage` tells you what was missed.
+- **Check `event.is_complete()`.** By default only the first 16 MiB of a body are
+  inspected. `event.coverage` and `event.report.errors()` tell you what was missed.
+- **Each message is reported once**, when its body ends, exceeds the limit or is
+  dropped. A leak in a long-lived response is reported only then.
+- **Custom rules need a `body_scanner` to see bodies.** Bodies are inspected frame
+  by frame and never stored. A rule without one sees only the URL and headers, and
+  the report is not complete unless its `needs_body` returns `false`.
 - **Compressed bodies are skipped.** Place this layer inside your compression
   layer to see the plain body.
 - **Handlers must be quick.** They run on the task that serves the traffic.
@@ -37,7 +42,8 @@ own method, such as `Router::layer` in axum.
 ## Changing rules at run time
 
 Pass a `SharedEngine` to the layer and keep a clone. `engine.replace(new_engine)`
-takes effect for the next inspection without interrupting traffic.
+takes effect for the next message without interrupting traffic. Messages already on
+their way finish with the engine they started with.
 
 ## Feature flags
 

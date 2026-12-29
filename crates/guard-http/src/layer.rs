@@ -18,7 +18,8 @@ use crate::{
     observer::{Config, Head},
 };
 
-const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
+/// The same as the default `max_stream_bytes` of an engine.
+const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Adds inspection to a service.
 ///
@@ -61,11 +62,16 @@ impl GuardLayer {
         }
     }
 
-    /// Sets how many bytes of each body are kept for inspection. The default is
-    /// 1 MiB.
+    /// Sets how many bytes of each body are inspected. The default is 16 MiB.
     ///
-    /// The engine has a limit of its own; the lower one applies. To inspect
-    /// more than 1 MiB, raise both.
+    /// A body that exceeds the limit is reported at that point. The engine has a
+    /// limit of its own,
+    /// [`max_stream_bytes`](guard_core::GuardEngineBuilder::max_stream_bytes);
+    /// the lower one applies. To inspect more than 16 MiB, raise both.
+    ///
+    /// Bodies are inspected as they pass through, so the limit bounds the time
+    /// spent, not the memory. A frame is inspected in one go: lower the limit if
+    /// your service sends large bodies as a single frame.
     pub fn max_body_bytes(mut self, limit: usize) -> Self {
         self.config.max_body_bytes = limit;
         self
@@ -142,12 +148,12 @@ where
             method: parts.method.clone(),
             uri: parts.uri.clone(),
         });
-        let head = self.config.requests.then(|| Head {
-            config: self.config.clone(),
+        let head = self.config.requests.then_some(Head {
+            config: &self.config,
             direction: Direction::Request,
-            method: parts.method.clone(),
-            uri: parts.uri.clone(),
-            headers: parts.headers.clone(),
+            method: &parts.method,
+            uri: &parts.uri,
+            headers: &parts.headers,
         });
 
         let body = GuardBody::new(body, head);
@@ -184,14 +190,15 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let (parts, body) = ready!(this.inner.poll(cx))?.into_parts();
-        let head = this.origin.take().map(|origin| Head {
-            config: origin.config,
+        let origin = this.origin.take();
+        let head = origin.as_ref().map(|origin| Head {
+            config: &origin.config,
             direction: Direction::Response {
                 status: parts.status,
             },
-            method: origin.method,
-            uri: origin.uri,
-            headers: parts.headers.clone(),
+            method: &origin.method,
+            uri: &origin.uri,
+            headers: &parts.headers,
         });
         let body = GuardBody::new(body, head);
         Poll::Ready(Ok(Response::from_parts(parts, body)))

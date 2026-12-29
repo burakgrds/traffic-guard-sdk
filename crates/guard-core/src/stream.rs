@@ -1,4 +1,4 @@
-use std::{fmt, mem};
+use std::{fmt, mem, ops::Deref, sync::Arc};
 
 use crate::{
     Findings, GuardEngine, GuardError, HttpMessage, InspectionReport, OverlapRequirement,
@@ -8,8 +8,9 @@ use crate::{
 
 /// Inspects a body that arrives in chunks, without storing all of it.
 ///
-/// [`GuardEngine::inspect_stream`] creates it. Give it every chunk with
-/// [`feed`](Self::feed), then call [`finish`](Self::finish) for the report.
+/// [`GuardEngine::inspect_stream`] and [`GuardEngine::inspect_stream_shared`]
+/// create it. Give it every chunk with [`feed`](Self::feed), then call
+/// [`finish`](Self::finish) for the report.
 /// How the body is divided into chunks does not matter: secrets that cross
 /// chunks are found too, and spans are relative to the whole body.
 ///
@@ -46,7 +47,7 @@ use crate::{
 /// ```
 #[must_use = "call `finish` to get the report"]
 pub struct StreamInspector<'e> {
-    engine: &'e GuardEngine,
+    engine: EngineRef<'e>,
     findings: Findings,
     /// The index of the check that reported each finding.
     origins: Vec<usize>,
@@ -60,6 +61,23 @@ pub struct StreamInspector<'e> {
     /// How many bytes of the body were accepted.
     total: usize,
     body_truncated: bool,
+}
+
+/// The engine of a stream, borrowed or kept alive by the stream itself.
+pub(crate) enum EngineRef<'e> {
+    Borrowed(&'e GuardEngine),
+    Shared(Arc<GuardEngine>),
+}
+
+impl Deref for EngineRef<'_> {
+    type Target = GuardEngine;
+
+    fn deref(&self) -> &GuardEngine {
+        match self {
+            Self::Borrowed(engine) => engine,
+            Self::Shared(engine) => engine,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -80,27 +98,30 @@ enum Group {
 }
 
 impl<'e> StreamInspector<'e> {
-    pub(crate) fn new(engine: &'e GuardEngine, message: &HttpMessage<'_>) -> Self {
+    pub(crate) fn new(engine: EngineRef<'e>, message: &HttpMessage<'_>) -> Self {
+        let mut findings = Findings::with_limit(engine.max_findings);
+        let mut origins = Vec::new();
+        let mut errors = Vec::new();
+        let head = message.with_body(&[]);
+        for (index, check) in engine.checks.iter().enumerate() {
+            if let Check::Rule(rule) = check {
+                if let Err(error) = rule.inspect(&head, &mut findings) {
+                    errors.push((index, error));
+                }
+                attribute_new_findings(&mut origins, &findings, index);
+            }
+        }
         let mut stream = Self {
-            engine,
-            findings: Findings::with_limit(engine.max_findings),
-            origins: Vec::new(),
-            errors: Vec::new(),
             states: vec![CheckState::default(); engine.checks.len()],
+            engine,
+            findings,
+            origins,
+            errors,
             buffer: Vec::new(),
             scanned: 0,
             total: 0,
             body_truncated: false,
         };
-        let head = message.with_body(&[]);
-        for (index, check) in engine.checks.iter().enumerate() {
-            if let Check::Rule(rule) = check {
-                if let Err(error) = rule.inspect(&head, &mut stream.findings) {
-                    stream.errors.push((index, error));
-                }
-                stream.attribute_new_findings_to(index);
-            }
-        }
         stream.feed(message.body());
         stream
     }
@@ -185,10 +206,19 @@ impl<'e> StreamInspector<'e> {
     /// Scans `window`, which starts at `base`. `next_start` is where the window
     /// after it starts, if there is one.
     fn scan(&mut self, window: &[u8], base: usize, next_start: Option<usize>, group: Group) {
-        if self.findings.is_truncated() {
+        // Borrows the fields one by one: the engine is read while the others
+        // change.
+        let Self {
+            engine,
+            findings,
+            origins,
+            errors,
+            states,
+            ..
+        } = self;
+        if findings.is_truncated() {
             return;
         }
-        let engine = self.engine;
         let group_of = |requirement| match requirement {
             OverlapRequirement::None => Group::PerChunk,
             OverlapRequirement::MaxBytes(_) | OverlapRequirement::Unbounded => Group::Overlapping,
@@ -216,37 +246,25 @@ impl<'e> StreamInspector<'e> {
             }
             let decided = match group {
                 Group::PerChunk => 0,
-                Group::Overlapping => self.states.get(index).map_or(0, |state| state.decided),
+                Group::Overlapping => states.get(index).map_or(0, |state| state.decided),
             };
             let frame = WindowFrame {
                 base,
                 decided: decided.saturating_sub(base),
                 next_start,
             };
-            let outcome = scan(
-                check.id(),
-                scanner,
-                window,
-                frame,
-                !is_unbounded,
-                &mut self.findings,
-            );
-            self.attribute_new_findings_to(index);
-            if let Some(state) = self.states.get_mut(index) {
+            let outcome = scan(check.id(), scanner, window, frame, !is_unbounded, findings);
+            attribute_new_findings(origins, findings, index);
+            if let Some(state) = states.get_mut(index) {
                 state.is_overlong |= outcome.is_overlong;
                 state.decided = base + outcome.undecided;
                 // A scanner that fails on every window must not fill the memory.
                 if !state.has_failed && !outcome.errors.is_empty() {
                     state.has_failed = true;
-                    self.errors
-                        .extend(outcome.errors.into_iter().map(|error| (index, error)));
+                    errors.extend(outcome.errors.into_iter().map(|error| (index, error)));
                 }
             }
         }
-    }
-
-    fn attribute_new_findings_to(&mut self, index: usize) {
-        self.origins.resize(self.findings.as_slice().len(), index);
     }
 
     /// Ends the body and returns the report.
@@ -288,12 +306,17 @@ impl<'e> StreamInspector<'e> {
     }
 }
 
+/// Notes that the check at `index` reported the findings without an origin.
+fn attribute_new_findings(origins: &mut Vec<usize>, findings: &Findings, index: usize) {
+    origins.resize(findings.as_slice().len(), index);
+}
+
 // Shows how much is buffered and found, never what: the masking is applied only
 // when the stream ends.
 impl fmt::Debug for StreamInspector<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamInspector")
-            .field("engine", &self.engine)
+            .field("engine", &*self.engine)
             .field("findings_len", &self.findings.as_slice().len())
             .field("errors", &self.errors)
             .field("buffer_len", &self.buffer.len())
