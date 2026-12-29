@@ -24,6 +24,7 @@ class ExampleApp extends StatelessWidget {
     );
     return MaterialApp(
       title: 'Traffic Guard',
+      debugShowCheckedModeBanner: false,
       theme: theme(Brightness.light),
       darkTheme: theme(Brightness.dark),
       home: const InspectPage(),
