@@ -46,9 +46,10 @@ jobs:
       - run: cargo check --workspace --all-features --locked
 
   # macOS, because plain Dart programs only find the bundled library there.
+  # Intel, because arm64 runners were unavailable for long periods.
   dart:
     name: Dart and Flutter
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 30
     defaults:
       run:
