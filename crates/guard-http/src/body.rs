@@ -13,8 +13,7 @@ use crate::{
 };
 
 pin_project! {
-    /// A body that forwards every frame unchanged while keeping a copy for
-    /// inspection.
+    /// A body that forwards every frame unchanged and inspects it on the way.
     ///
     /// [`GuardService`](crate::GuardService) creates it; you only see it in
     /// type signatures.
@@ -27,7 +26,7 @@ pin_project! {
 
 impl<B: Body> GuardBody<B> {
     /// Wraps `inner`, without inspecting it if `head` is `None`.
-    pub(crate) fn new(inner: B, head: Option<Head>) -> Self {
+    pub(crate) fn new(inner: B, head: Option<Head<'_>>) -> Self {
         let observer = Observer::new(head, &inner);
         Self { inner, observer }
     }

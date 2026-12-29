@@ -38,8 +38,9 @@
 //!
 //! Each request and each response produces one [`GuardEvent`]. It is created
 //! when the body ends, when it exceeds the limit, or when it is dropped early.
-//! Inspection and handler run on the task that polls the body, so a handler
-//! should return quickly and must not block.
+//! Bodies are inspected frame by frame, without storing them. Inspection and
+//! handler run on the task that polls the body, so a handler should return
+//! quickly and must not block.
 //!
 //! No event is created for a response if the service returns an error.
 //!
@@ -47,6 +48,10 @@
 //!
 //! - Compressed bodies, reported as [`BodyCoverage::Encoded`]. Place this layer
 //!   inside a compression layer to see the plain body.
+//! - Bodies, by a custom [`Rule`](guard_core::Rule) without a
+//!   [`body_scanner`](guard_core::Rule::body_scanner). Unless its
+//!   [`needs_body`](guard_core::Rule::needs_body) returns `false`, reports about
+//!   messages with a body are not complete.
 //! - Trailers, and traffic after a protocol upgrade such as WebSocket.
 //! - The scheme and authority of a URI. [`Url`](guard_core::Location::Url) spans
 //!   are offsets into [`Uri::path_and_query`](http::Uri::path_and_query).

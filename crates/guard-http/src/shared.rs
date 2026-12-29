@@ -9,8 +9,9 @@ use guard_core::GuardEngine;
 /// up the engine, so replacing it does not wait for them. An inspection that is
 /// already running finishes with the engine it started with.
 ///
-/// A message is inspected when its body ends, so a long response may be
-/// inspected by a newer engine than the one in place when it started.
+/// The inspection of a message starts with its headers and lasts until its body
+/// ends, so a long response keeps using the engine that was in place when it
+/// started.
 ///
 /// ```
 /// use guard_core::{GuardEngine, GuardError, SecretLeaks};

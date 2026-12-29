@@ -10,8 +10,11 @@ use std::{
 };
 
 use bytes::Bytes;
-use guard_core::{FindingKind, GuardEngine, Location, SecretLeaks};
-use guard_http::{BodyCoverage, Direction, GuardEvent, GuardLayer};
+use guard_core::{
+    FindingKind, Findings, GuardEngine, GuardError, HttpMessage, Location, Rule, RuleId,
+    SecretLeaks,
+};
+use guard_http::{BodyCoverage, Direction, GuardEvent, GuardLayer, SharedEngine};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body::Frame;
 use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::UnsyncBoxBody};
@@ -29,7 +32,7 @@ fn secrets_only() -> GuardEngine {
         .unwrap()
 }
 
-fn recording(engine: GuardEngine) -> (GuardLayer, Events) {
+fn recording(engine: impl Into<SharedEngine>) -> (GuardLayer, Events) {
     let events = Events::default();
     let sink = Arc::clone(&events);
     let layer = GuardLayer::new(engine, move |event| sink.lock().unwrap().push(event));
@@ -44,9 +47,16 @@ fn full(text: impl Into<Bytes>) -> TestBody {
 
 /// A body of unknown length that yields `chunks`.
 fn chunks(chunks: Vec<Result<&'static str, io::Error>>) -> TestBody {
-    let frames = chunks
-        .into_iter()
-        .map(|chunk| chunk.map(|text| Frame::data(Bytes::from(text))));
+    frames(
+        chunks
+            .into_iter()
+            .map(|chunk| chunk.map(Bytes::from))
+            .collect(),
+    )
+}
+
+fn frames(chunks: Vec<Result<Bytes, io::Error>>) -> TestBody {
+    let frames = chunks.into_iter().map(|chunk| chunk.map(Frame::data));
     StreamBody::new(Iter(frames)).boxed_unsync()
 }
 
@@ -175,7 +185,7 @@ async fn frames_are_forwarded_before_the_body_ends() {
 }
 
 #[tokio::test]
-async fn limit_applies_to_the_copy_not_to_the_traffic() {
+async fn limit_applies_to_the_inspection_not_to_the_traffic() {
     let (layer, events) = recording(secrets_only());
     let layer = layer.max_body_bytes(KEY.len());
 
@@ -199,7 +209,7 @@ async fn limit_applies_to_the_copy_not_to_the_traffic() {
 async fn lower_engine_limit_is_reported_as_truncation() {
     let engine = GuardEngine::builder()
         .rule(SecretLeaks::new().unwrap())
-        .max_body_bytes(3)
+        .max_stream_bytes(3)
         .build()
         .unwrap();
     let (layer, events) = recording(engine);
@@ -333,4 +343,167 @@ async fn trailers_are_forwarded() {
 
     assert_eq!(collected.trailers(), Some(&trailers));
     assert_eq!(events.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn secrets_beyond_the_first_mebibyte_are_found_and_frames_stay_the_same() {
+    const START: usize = 3 * 1024 * 1024 - 7; // crosses two frames of any size below
+    let mut body = vec![b'.'; START];
+    body.extend(KEY.as_bytes());
+    body.extend(b" the end");
+    let body = Bytes::from(body);
+
+    for size in [1024, 16 * 1024, 1024 * 1024, body.len()] {
+        let (layer, events) = recording(secrets_only());
+        let sent: Vec<Bytes> = (0..body.len())
+            .step_by(size)
+            .map(|start| body.slice(start..body.len().min(start + size)))
+            .collect();
+        let response = Response::new(frames(sent.iter().cloned().map(Ok).collect()));
+        let mut response = exchange(&layer, Request::new(full("")), response).await;
+
+        let mut received = Vec::new();
+        while let Some(frame) = response.body_mut().frame().await {
+            received.push(frame.unwrap().into_data().unwrap());
+        }
+        assert!(received == sent, "frames of {size} bytes were changed");
+        // The very same memory, not a copy.
+        assert!(
+            received
+                .iter()
+                .map(|b| b.as_ptr())
+                .eq(sent.iter().map(|b| b.as_ptr()))
+        );
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events[1].is_complete(), "{size}");
+        let findings = events[1].report.findings();
+        assert_eq!(findings.len(), 1, "{size}");
+        let span = START..START + KEY.len();
+        assert_eq!(findings[0].location, Location::Body { span });
+    }
+}
+
+#[tokio::test]
+async fn both_limits_are_exact_across_frames() {
+    let len = KEY.len();
+    // (layer limit, engine limit)
+    for (layer_limit, engine_limit) in [(len, usize::MAX), (usize::MAX, len)] {
+        for (tail, expected) in [("", BodyCoverage::Complete), (" ", BodyCoverage::Truncated)] {
+            let engine = GuardEngine::builder()
+                .rule(SecretLeaks::new().unwrap())
+                .max_stream_bytes(engine_limit)
+                .build()
+                .unwrap();
+            let (layer, events) = recording(engine);
+            let layer = layer.max_body_bytes(layer_limit);
+            let body = chunks(vec![Ok(&KEY[..8]), Ok(&KEY[8..]), Ok(tail)]);
+
+            let event = response_event(&layer, &events, body).await;
+
+            assert_eq!(event.coverage, expected);
+            assert_eq!(event.is_complete(), tail.is_empty());
+            assert_eq!(event.report.findings().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn exceeding_the_limit_reports_before_the_body_ends() {
+    let (layer, events) = recording(secrets_only());
+    let layer = layer.max_body_bytes(4);
+    let body = chunks(vec![Ok("12345"), Ok("more")]);
+    let mut response = exchange(&layer, Request::new(full("")), Response::new(body)).await;
+
+    response.body_mut().frame().await.unwrap().unwrap();
+    assert_eq!(events.lock().unwrap()[1].coverage, BodyCoverage::Truncated);
+
+    drop(response);
+    assert_eq!(events.lock().unwrap().len(), 2, "reported only once");
+}
+
+#[tokio::test]
+async fn interrupted_body_keeps_findings_from_earlier_frames() {
+    for error in [true, false] {
+        let (layer, events) = recording(secrets_only());
+        let (start, end) = KEY.split_at(8);
+        let body = chunks(vec![Ok(start), Ok(end), Err(io::Error::other("reset"))]);
+        let mut response = exchange(&layer, Request::new(full("")), Response::new(body)).await;
+        for _ in 0..2 {
+            response.body_mut().frame().await.unwrap().unwrap();
+        }
+        if error {
+            assert!(response.body_mut().frame().await.unwrap().is_err());
+        }
+        drop(response);
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].coverage, BodyCoverage::Interrupted);
+        assert_eq!(events[1].report.findings().len(), 1);
+        assert!(!events[1].is_complete());
+    }
+}
+
+/// Inspects headers only, or claims to need the body as well.
+struct Plain {
+    id: RuleId,
+    needs_body: bool,
+}
+
+impl Plain {
+    fn engine(id: &'static str, needs_body: bool) -> GuardEngine {
+        let id = RuleId::from_static(id);
+        GuardEngine::builder()
+            .rule(Self { id, needs_body })
+            .build()
+            .unwrap()
+    }
+}
+
+impl Rule for Plain {
+    fn id(&self) -> &RuleId {
+        &self.id
+    }
+
+    fn inspect(&self, _: &HttpMessage<'_>, _: &mut Findings) -> Result<(), GuardError> {
+        Ok(())
+    }
+
+    fn needs_body(&self) -> bool {
+        self.needs_body
+    }
+}
+
+#[tokio::test]
+async fn a_rule_that_cannot_see_the_body_makes_the_event_incomplete() {
+    for needs_body in [true, false] {
+        let (layer, events) = recording(Plain::engine("test.plain", needs_body));
+
+        let event = response_event(&layer, &events, full("text")).await;
+        assert_eq!(event.coverage, BodyCoverage::Complete);
+        assert_eq!(event.is_complete(), !needs_body);
+
+        let event = response_event(&layer, &events, full("")).await;
+        assert!(event.is_complete(), "an empty body has nothing to miss");
+    }
+}
+
+#[tokio::test]
+async fn a_message_finishes_with_the_engine_it_started_with() {
+    let engine = SharedEngine::new(secrets_only());
+    let (layer, events) = recording(engine.clone());
+    let (start, end) = KEY.split_at(8);
+    let body = chunks(vec![Ok(start), Ok(end)]);
+    let mut response = exchange(&layer, Request::new(full("")), Response::new(body)).await;
+
+    response.body_mut().frame().await.unwrap().unwrap();
+    engine.replace(Plain::engine("test.silent", false));
+    let _ = response.into_body().collect().await;
+    let before = std::mem::take(&mut *events.lock().unwrap());
+    assert_eq!(before[1].report.findings().len(), 1);
+
+    let event = response_event(&layer, &events, full(KEY)).await;
+    assert!(event.report.findings().is_empty());
 }

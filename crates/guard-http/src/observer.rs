@@ -1,7 +1,6 @@
 use std::{sync::Arc, time::SystemTime};
 
-use bytes::Bytes;
-use guard_core::{Header, HttpMessage, HttpRequest, HttpResponse};
+use guard_core::{Header, HttpMessage, HttpRequest, HttpResponse, StreamInspector};
 use http::{
     HeaderMap, Method, Uri,
     header::{CONTENT_ENCODING, CONTENT_LENGTH},
@@ -20,15 +19,15 @@ pub(crate) struct Config {
 }
 
 /// Everything about a message except its body.
-pub(crate) struct Head {
-    pub(crate) config: Config,
+pub(crate) struct Head<'a> {
+    pub(crate) config: &'a Config,
     pub(crate) direction: Direction,
-    pub(crate) method: Method,
-    pub(crate) uri: Uri,
-    pub(crate) headers: HeaderMap,
+    pub(crate) method: &'a Method,
+    pub(crate) uri: &'a Uri,
+    pub(crate) headers: &'a HeaderMap,
 }
 
-impl Head {
+impl Head<'_> {
     /// A response to HEAD describes a body but never sends one.
     fn forbids_body(&self) -> bool {
         self.method == Method::HEAD && matches!(self.direction, Direction::Response { .. })
@@ -48,7 +47,8 @@ impl Head {
         value.to_str().ok()?.parse().ok()
     }
 
-    fn inspect(self, body: &[u8], coverage: BodyCoverage) {
+    /// Inspects everything but the body.
+    fn inspect(&self) -> Inspection {
         let headers: Vec<Header<'_>> = self
             .headers
             .iter()
@@ -64,21 +64,44 @@ impl Head {
                     self.method.as_str(),
                     target,
                     &headers,
-                    body,
+                    b"",
                 ))
             }
             Direction::Response { status } => {
-                HttpMessage::Response(HttpResponse::new(status.as_u16(), &headers, body))
+                HttpMessage::Response(HttpResponse::new(status.as_u16(), &headers, b""))
             }
         };
+        Inspection {
+            stream: self.config.engine.current().inspect_stream_shared(&message),
+            room: self.config.max_body_bytes,
+            handler: Arc::clone(&self.config.handler),
+            direction: self.direction,
+            method: self.method.clone(),
+            uri: self.uri.clone(),
+        }
+    }
+}
 
-        let report = self.config.engine.current().inspect(&message);
+/// An inspection that waits for more of the body.
+struct Inspection {
+    stream: StreamInspector<'static>,
+    /// How many more bytes the limit of the layer allows.
+    room: usize,
+    handler: Arc<dyn ReportHandler>,
+    direction: Direction,
+    method: Method,
+    uri: Uri,
+}
+
+impl Inspection {
+    fn report(self, coverage: BodyCoverage) {
+        let report = self.stream.finish();
         // The engine has a limit of its own, which may be the lower one.
         let coverage = match coverage {
             BodyCoverage::Complete if report.is_body_truncated() => BodyCoverage::Truncated,
             other => other,
         };
-        self.config.handler.handle(GuardEvent {
+        self.handler.handle(GuardEvent {
             time: SystemTime::now(),
             direction: self.direction,
             method: self.method,
@@ -89,57 +112,27 @@ impl Head {
     }
 }
 
-/// A copy of the beginning of a body.
-///
-/// A body that arrives in one piece is shared, not copied. Later pieces are
-/// copied into one buffer: holding on to many small `Bytes` could keep far more
-/// memory alive than the limit allows.
-enum Captured {
-    Shared(Bytes),
-    Joined(Vec<u8>),
-}
-
-impl Captured {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Shared(bytes) => bytes,
-            Self::Joined(bytes) => bytes,
-        }
-    }
-
-    fn push(&mut self, data: Bytes) {
-        match self {
-            Self::Shared(first) if first.is_empty() => *first = data,
-            Self::Shared(first) => *self = Self::Joined([&first[..], &data[..]].concat()),
-            Self::Joined(bytes) => bytes.extend_from_slice(&data),
-        }
-    }
-}
-
 /// Watches one body and reports exactly once, at the latest when dropped.
 pub(crate) struct Observer {
     /// `None` once reported, or if this message is not inspected.
-    head: Option<Box<Head>>,
-    captured: Captured,
+    inspection: Option<Box<Inspection>>,
     seen: u64,
     content_length: Option<u64>,
 }
 
 impl Observer {
-    pub(crate) fn new(head: Option<Head>, body: &impl Body) -> Self {
+    pub(crate) fn new(head: Option<Head<'_>>, body: &impl Body) -> Self {
         let mut observer = Self {
-            content_length: head.as_ref().and_then(Head::content_length),
-            head: head.map(Box::new),
-            captured: Captured::Shared(Bytes::new()),
+            inspection: head.as_ref().map(|head| Box::new(head.inspect())),
             seen: 0,
+            content_length: head.as_ref().and_then(Head::content_length),
         };
-        if let Some(head) = &observer.head {
+        if let Some(head) = head {
             if head.forbids_body() {
                 observer.finish(BodyCoverage::Complete);
             } else {
-                let is_encoded = head.is_encoded();
                 observer.finish_if_ended(body);
-                if is_encoded {
+                if head.is_encoded() {
                     observer.finish(BodyCoverage::Encoded);
                 }
             }
@@ -147,20 +140,20 @@ impl Observer {
         observer
     }
 
-    pub(crate) fn on_data(&mut self, data: &Bytes) {
-        let Some(head) = &self.head else {
+    pub(crate) fn on_data(&mut self, data: &[u8]) {
+        // Taken out while scanning: if a custom scanner panics, a half-scanned
+        // body must not be reported as complete later.
+        let Some(mut inspection) = self.inspection.take() else {
             return;
         };
-        let room = head
-            .config
-            .max_body_bytes
-            .saturating_sub(self.captured.as_slice().len());
         self.seen = self.seen.saturating_add(data.len() as u64);
-        if data.len() > room {
-            self.captured.push(data.slice(..room));
-            self.finish(BodyCoverage::Truncated);
+        let kept = data.get(..inspection.room).unwrap_or(data);
+        inspection.room -= kept.len();
+        inspection.stream.feed(kept);
+        if kept.len() < data.len() {
+            inspection.report(BodyCoverage::Truncated);
         } else {
-            self.captured.push(data.clone());
+            self.inspection = Some(inspection);
         }
     }
 
@@ -178,9 +171,8 @@ impl Observer {
     }
 
     pub(crate) fn finish(&mut self, coverage: BodyCoverage) {
-        if let Some(head) = self.head.take() {
-            let captured = std::mem::replace(&mut self.captured, Captured::Shared(Bytes::new()));
-            head.inspect(captured.as_slice(), coverage);
+        if let Some(inspection) = self.inspection.take() {
+            inspection.report(coverage);
         }
     }
 }

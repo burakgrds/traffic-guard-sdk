@@ -1,9 +1,9 @@
-use std::{collections::HashSet, fmt};
+use std::{collections::HashSet, fmt, sync::Arc};
 
 use crate::{
     BodyFindingSink, BodyScanner, Findings, GuardError, HttpMessage, InspectionReport,
     OverlapRequirement, Rule, RuleId, SecretLeaks, SecurityHeaders, StreamInspector,
-    body_scanner::WindowFrame, prefilter::PrefilterIndex,
+    body_scanner::WindowFrame, prefilter::PrefilterIndex, stream::EngineRef,
 };
 
 const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -143,7 +143,42 @@ impl GuardEngine {
     /// See [`StreamInspector`] for an example and for what to know about long
     /// matches and about rules that need the whole body.
     pub fn inspect_stream(&self, message: &HttpMessage<'_>) -> StreamInspector<'_> {
-        StreamInspector::new(self, message)
+        StreamInspector::new(EngineRef::Borrowed(self), message)
+    }
+
+    /// Like [`inspect_stream`](Self::inspect_stream), but the stream keeps the
+    /// engine alive instead of borrowing it.
+    ///
+    /// Use it to store the stream in a struct or to move it to another task or
+    /// thread. The stream ends with this engine, even if the application has
+    /// switched to another one by then.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use guard_core::{GuardEngine, GuardError, HttpMessage, HttpRequest, StreamInspector};
+    ///
+    /// struct Upload {
+    ///     stream: StreamInspector<'static>,
+    /// }
+    ///
+    /// # fn main() -> Result<(), GuardError> {
+    /// let engine = Arc::new(GuardEngine::builder().with_default_rules().build()?);
+    /// let head = HttpMessage::Request(HttpRequest::new("POST", "/", &[], b""));
+    /// let mut upload = Upload {
+    ///     stream: engine.inspect_stream_shared(&head),
+    /// };
+    /// drop(engine);
+    ///
+    /// upload.stream.feed(b"AKIAIOSFODNN7EXAMPLE");
+    /// assert_eq!(upload.stream.finish().findings().len(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn inspect_stream_shared(
+        self: &Arc<Self>,
+        message: &HttpMessage<'_>,
+    ) -> StreamInspector<'static> {
+        StreamInspector::new(EngineRef::Shared(Arc::clone(self)), message)
     }
 
     /// Applies the masking and creates the report.
