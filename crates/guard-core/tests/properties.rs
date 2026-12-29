@@ -43,9 +43,22 @@ fn stream(engine: &GuardEngine, body: &[u8], sizes: &[usize]) -> InspectionRepor
     stream.finish()
 }
 
-/// Sizes from 0 to 512, at least one of them not 0.
-fn chunk_sizes() -> impl Strategy<Value = Vec<usize>> {
-    (vec(0..=512_usize, 0..12), 1..=512_usize).prop_map(|(mut sizes, last)| {
+/// Sizes at which something can go wrong, and others up to 512. At least one of
+/// them is not 0.
+fn chunk_sizes(overlap: usize) -> impl Strategy<Value = Vec<usize>> {
+    let special = [
+        0,
+        1,
+        overlap.saturating_sub(1),
+        overlap,
+        overlap.saturating_add(1),
+        overlap.saturating_mul(2),
+        overlap.saturating_mul(2).saturating_add(1),
+    ];
+    let size = prop_oneof![select(special.to_vec()), 0..=512_usize];
+    // Often the same size again and again, such as single bytes.
+    let last = prop_oneof![select(special[1..].to_vec()), 1..=512_usize];
+    (vec(size, 0..12), last).prop_map(|(mut sizes, last)| {
         sizes.push(last);
         sizes
     })
@@ -73,10 +86,15 @@ fn secret() -> impl Strategy<Value = (&'static str, String)> {
     (context, value)
 }
 
-/// Bytes that are rarely valid UTF-8. The line breaks keep them from becoming
-/// part of a secret.
+/// Bytes that are rarely valid UTF-8, or characters of two to four bytes. The
+/// line breaks keep them from becoming part of a secret.
 fn noise() -> impl Strategy<Value = Vec<u8>> {
-    vec(any::<u8>(), 0..120).prop_map(|noise| [b"\n", noise.as_slice(), b"\n"].concat())
+    let characters = select(vec!["\u{E9}", "\u{65E5}", "\u{1F511}"]);
+    let noise = prop_oneof![
+        vec(any::<u8>(), 0..120),
+        vec(characters, 0..40).prop_map(|text| text.concat().into_bytes()),
+    ];
+    noise.prop_map(|noise| [b"\n", noise.as_slice(), b"\n"].concat())
 }
 
 /// A body and the secrets in it, with their positions.
@@ -128,6 +146,8 @@ fn hostile_body() -> impl Strategy<Value = Vec<u8>> {
         "a1",
         "a1b2c3d4e5f6a7b8c9d0",
         "abcdefghijklmnop",
+        "\u{E9}",
+        "\u{1F511}",
     ]);
     let repeated = (piece, prop_oneof![9 => Just(1_usize), 1 => 2..60_usize]);
     vec(repeated, 0..150).prop_map(|pieces| {
@@ -159,7 +179,7 @@ fn surrounding_token(body: &[u8], span: &Range<usize>) -> Range<usize> {
 fn chunks_do_not_change_the_findings() {
     for overlap in [OVERLAP, 4096] {
         let engine = default_rules().max_overlap_bytes(overlap).build().unwrap();
-        proptest!(config(256), |((body, _) in body_with_secrets(), sizes in chunk_sizes())| {
+        proptest!(config(256), |((body, _) in body_with_secrets(), sizes in chunk_sizes(overlap))| {
             let whole = engine.inspect(&post(&body));
             let streamed = stream(&engine, &body, &sizes);
 
@@ -177,7 +197,7 @@ fn every_secret_is_found_and_none_is_shown() {
             .masking(masking)
             .build()
             .unwrap();
-        proptest!(config(256), |((body, secrets) in body_with_secrets(), sizes in chunk_sizes())| {
+        proptest!(config(256), |((body, secrets) in body_with_secrets(), sizes in chunk_sizes(OVERLAP))| {
             for report in [engine.inspect(&post(&body)), stream(&engine, &body, &sizes)] {
                 let spans: Vec<_> = report.findings().iter().filter_map(body_span).collect();
                 let output = format!("{report:?}");
@@ -196,19 +216,34 @@ fn every_secret_is_found_and_none_is_shown() {
 }
 
 #[test]
-fn a_secret_is_found_or_the_report_is_incomplete() {
+fn a_complete_report_misses_and_invents_nothing() {
     for overlap in [64, 100, 300] {
         let engine = default_rules().max_overlap_bytes(overlap).build().unwrap();
         proptest!(config(1_000), |(
             body in hostile_body(),
-            sizes in chunk_sizes(),
+            sizes in chunk_sizes(overlap),
         )| {
             let whole = engine.inspect(&post(&body));
             let streamed = stream(&engine, &body, &sizes);
 
+            let spans: Vec<_> = streamed.findings().iter().filter_map(body_span).collect();
+            let expected_spans: Vec<_> = whole.findings().iter().filter_map(body_span).collect();
+            for (index, span) in spans.iter().enumerate() {
+                prop_assert!(!spans[..index].contains(span), "{span:?} is repeated");
+            }
             if streamed.is_complete() {
-                let spans: Vec<_> = streamed.findings().iter().filter_map(body_span).collect();
-                for expected in whole.findings().iter().filter_map(body_span) {
+                for span in &spans {
+                    let token = surrounding_token(&body, span);
+                    let is_real = expected_spans
+                        .iter()
+                        .any(|expected| expected.start < token.end && token.start < expected.end);
+                    prop_assert!(
+                        is_real,
+                        "overlap {overlap}: {span:?} is invented in {:?}",
+                        String::from_utf8_lossy(&body),
+                    );
+                }
+                for expected in expected_spans {
                     let token = surrounding_token(&body, &expected);
                     let is_found = spans
                         .iter()
@@ -226,9 +261,9 @@ fn a_secret_is_found_or_the_report_is_incomplete() {
 
 #[test]
 fn arbitrary_bytes_never_panic_and_spans_stay_in_the_body() {
-    for overlap in [0, 1, 20, 4096, usize::MAX] {
+    for overlap in [64, 65, 4096, usize::MAX] {
         let engine = default_rules().max_overlap_bytes(overlap).build().unwrap();
-        proptest!(config(256), |(body in vec(any::<u8>(), 0..2_000), sizes in chunk_sizes())| {
+        proptest!(config(256), |(body in vec(any::<u8>(), 0..2_000), sizes in chunk_sizes(overlap))| {
             for report in [engine.inspect(&post(&body)), stream(&engine, &body, &sizes)] {
                 for span in report.findings().iter().filter_map(body_span) {
                     prop_assert!(body.get(span).is_some());
@@ -246,7 +281,7 @@ fn exceeding_a_limit_makes_the_report_incomplete() {
             .max_findings(max_findings)
             .build()
             .unwrap();
-        proptest!(config(256), |((body, secrets) in body_with_secrets(), sizes in chunk_sizes())| {
+        proptest!(config(256), |((body, secrets) in body_with_secrets(), sizes in chunk_sizes(OVERLAP))| {
             let report = stream(&engine, &body, &sizes);
 
             prop_assert!(report.findings().len() <= max_findings);

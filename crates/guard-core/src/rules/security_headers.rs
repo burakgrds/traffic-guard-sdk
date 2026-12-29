@@ -102,6 +102,10 @@ impl Rule for SecurityHeaders {
         }
         Ok(())
     }
+
+    fn needs_body(&self) -> bool {
+        false
+    }
 }
 
 fn is_html(headers: &[Header<'_>]) -> bool {

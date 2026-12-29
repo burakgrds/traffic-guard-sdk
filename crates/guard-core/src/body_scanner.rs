@@ -26,10 +26,15 @@ pub enum OverlapRequirement {
     /// neighbouring bytes that the pattern checks.
     ///
     /// Too small a value can cause missed secrets and false alarms at the
-    /// boundary between chunks.
+    /// boundary between chunks. An engine cannot be built if the value is larger
+    /// than its maximum overlap.
     MaxBytes(usize),
     /// Matches have no upper limit. The engine uses its maximum overlap; see
     /// [`max_overlap_bytes`](crate::GuardEngineBuilder::max_overlap_bytes).
+    ///
+    /// The scanner must call [`BodyFindingSink::record_partial`] for a match
+    /// that is not complete at the end of a window. Otherwise a match longer
+    /// than the overlap is missed without notice.
     Unbounded,
 }
 
@@ -148,6 +153,8 @@ pub struct BodyFindingSink<'a> {
     overlong: bool,
     /// Matches that end here or later are left to the next window.
     undecided: usize,
+    /// Just after the end of the last match that this window reported.
+    reported: usize,
 }
 
 impl<'a> BodyFindingSink<'a> {
@@ -176,6 +183,7 @@ impl<'a> BodyFindingSink<'a> {
             is_overlap_enough,
             overlong: false,
             undecided: window.len(),
+            reported: 0,
         }
     }
 
@@ -208,16 +216,17 @@ impl<'a> BodyFindingSink<'a> {
         .with_evidence(Redacted::new(secret));
         full.label = finding.label;
         self.findings.push(full);
+        self.reported = self.reported.max(context.end + 1);
     }
 
     /// Reports that a match may start at `start` and go on past the end of the
     /// window.
     ///
-    /// Call it, before recording anything, for matches that can be longer than
-    /// the overlap between windows or that would replace shorter ones. The next
-    /// window then decides about everything after `start`. If it does not reach
-    /// back that far, the match can be missed, and the report is marked as
-    /// incomplete.
+    /// Call it for matches that can be longer than the overlap between windows
+    /// or that would replace shorter ones. The next window then decides about
+    /// everything after `start`, except for what was recorded already, so call
+    /// it before recording anything. If the next window does not reach back that
+    /// far, the match can be missed, and the report is marked as incomplete.
     ///
     /// It has no effect if the window is the end of the body.
     ///
@@ -232,17 +241,16 @@ impl<'a> BodyFindingSink<'a> {
     /// sink.record_partial(8);
     /// assert!(findings.as_slice().is_empty());
     /// ```
-    pub const fn record_partial(&mut self, start: usize) {
+    pub fn record_partial(&mut self, start: usize) {
         if start > self.window.len() {
             self.invalid_span = true;
         } else if self.is_lost_afterwards(start) {
             self.overlong = true;
         } else if start < self.undecided {
-            self.undecided = if start < self.frame.decided {
-                self.frame.decided
-            } else {
-                start + 1
-            };
+            // What was decided on already must not be reported again.
+            let decided = self.frame.decided.max(self.reported);
+            let undecided = if start < decided { decided } else { start + 1 };
+            self.undecided = self.undecided.min(undecided);
         }
     }
 
@@ -318,7 +326,7 @@ impl fmt::Debug for BodyFindingSink<'_> {
         f.debug_struct("BodyFindingSink")
             .field("rule_id", &self.rule_id)
             .field("window_len", &self.window.len())
-            .field("findings", &self.findings)
+            .field("findings_len", &self.findings.as_slice().len())
             .field("invalid_span", &self.invalid_span)
             .finish_non_exhaustive()
     }
@@ -499,10 +507,31 @@ mod tests {
     }
 
     #[test]
-    fn debug_hides_the_window() {
+    fn a_late_partial_match_does_not_take_back_what_was_recorded() {
+        let frame = WindowFrame {
+            base: 100,
+            decided: 0,
+            next_start: Some(3),
+        };
+        for (is_recorded, undecided) in [(false, 6), (true, 14)] {
+            let mut findings = Findings::new();
+            let mut sink = BodyFindingSink::framed(&ID, WINDOW, &mut findings, frame, false);
+            if is_recorded {
+                sink.record(7..13, draft());
+            }
+            sink.record_partial(5);
+            assert_eq!(sink.undecided(), undecided);
+        }
+    }
+
+    #[test]
+    fn debug_hides_the_window_and_the_evidence() {
         let mut findings = Findings::new();
-        let sink = BodyFindingSink::new(&ID, WINDOW, &mut findings);
+        let mut sink = BodyFindingSink::new(&ID, WINDOW, &mut findings);
+        sink.record(7..23, draft());
         let output = format!("{sink:?}");
+
+        assert!(!output.contains("abcd"), "{output}");
 
         assert!(output.contains("window_len: 23"), "{output}");
         assert!(!output.contains("Bearer"), "{output}");
