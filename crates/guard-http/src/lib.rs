@@ -52,6 +52,10 @@
 //!   [`body_scanner`](guard_core::Rule::body_scanner). Unless its
 //!   [`needs_body`](guard_core::Rule::needs_body) returns `false`, reports about
 //!   messages with a body are not complete.
+//! - All of a match longer than 64 KiB, if it crosses frames. The report is then
+//!   not complete. To change the length, set
+//!   [`max_overlap_bytes`](guard_core::GuardEngineBuilder::max_overlap_bytes);
+//!   an open body stores up to twice as much.
 //! - Trailers, and traffic after a protocol upgrade such as WebSocket.
 //! - The scheme and authority of a URI. [`Url`](guard_core::Location::Url) spans
 //!   are offsets into [`Uri::path_and_query`](http::Uri::path_and_query).

@@ -8,7 +8,9 @@ use crate::{
 
 const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_MAX_FINDINGS: usize = 1_000;
-const DEFAULT_MAX_OVERLAP_BYTES: usize = 4 * 1024;
+/// Long enough for large tokens and for most source maps embedded in scripts,
+/// which look like the start of a token.
+const DEFAULT_MAX_OVERLAP_BYTES: usize = 64 * 1024;
 /// With less, even the words that secrets are recognized by can be cut apart.
 const MIN_UNBOUNDED_OVERLAP_BYTES: usize = 64;
 const DEFAULT_MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
@@ -364,7 +366,7 @@ impl GuardEngineBuilder {
     }
 
     /// Sets how many bytes at most are carried over from one chunk of a stream
-    /// to the next. The default is 4 KiB.
+    /// to the next. The default is 64 KiB.
     ///
     /// A match longer than this can be missed when it crosses two chunks; see
     /// [`StreamInspector`]. A stream stores up to twice as many bytes.

@@ -195,7 +195,7 @@ fn misconfiguration_is_an_error() {
 fn stream_settings_are_stored_and_do_not_affect_inspect() {
     let default = GuardEngine::builder().with_default_rules().build().unwrap();
     let output = format!("{default:?}");
-    assert!(output.contains("max_overlap_bytes: 4096"), "{output}");
+    assert!(output.contains("max_overlap_bytes: 65536"), "{output}");
     assert!(output.contains("max_stream_bytes: 16777216"), "{output}");
 
     let engine = GuardEngine::builder()
