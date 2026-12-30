@@ -34,6 +34,9 @@ own method, such as `Router::layer` in axum.
 - **Custom rules need a `body_scanner` to see bodies.** Bodies are inspected frame
   by frame and never stored. A rule without one sees only the URL and headers, and
   the report is not complete unless its `needs_body` returns `false`.
+- **Very long matches can be cut short.** If one is longer than 64 KiB, the report is
+  not complete. The engine's `max_overlap_bytes` sets this length; an open body stores
+  up to twice as much.
 - **Compressed bodies are skipped.** Place this layer inside your compression
   layer to see the plain body.
 - **Handlers must be quick.** They run on the task that serves the traffic.

@@ -422,7 +422,7 @@ fn debug_hides_the_buffer() {
     assert!(output.contains("buffer_len: 20"), "{output}");
 
     // The masking of the engine is applied only when the stream ends.
-    stream.feed(&[b' '; 9_000]);
+    stream.feed(&[b' '; 140_000]);
     let output = format!("{stream:?}");
     assert!(output.contains("findings_len: 1"), "{output}");
     assert!(!output.contains("AKIA"), "{output}");

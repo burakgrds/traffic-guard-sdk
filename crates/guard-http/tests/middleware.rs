@@ -507,3 +507,35 @@ async fn a_message_finishes_with_the_engine_it_started_with() {
     let event = response_event(&layer, &events, full(KEY)).await;
     assert!(event.report.findings().is_empty());
 }
+
+#[tokio::test]
+async fn long_matches_are_inspected_whole_whatever_the_frames() {
+    let secret = "a1".repeat(3_000);
+    let with_secret = Bytes::from(format!("api_key = \"{secret}\"\n"));
+    // Starts like a token, but is none.
+    let source_map = Bytes::from(format!(
+        "a();\n//# sourceMappingURL=data:application/json;base64,eyJ2ZXJz{}",
+        "QUJDabcd0123xyzZ".repeat(2_500)
+    ));
+    for (body, span) in [(with_secret, Some(11..6_011)), (source_map, None)] {
+        for size in [1_400, 16 * 1024, body.len()] {
+            let (layer, events) = recording(secrets_only());
+            let sent = (0..body.len())
+                .step_by(size)
+                .map(|start| Ok(body.slice(start..body.len().min(start + size))))
+                .collect();
+
+            let event = response_event(&layer, &events, frames(sent)).await;
+
+            assert!(event.is_complete(), "{size}");
+            let found: Vec<_> = event
+                .report
+                .into_findings()
+                .into_iter()
+                .map(|finding| finding.location)
+                .collect();
+            let expected = span.clone().map(|span| Location::Body { span });
+            assert_eq!(found, Vec::from_iter(expected), "{size}");
+        }
+    }
+}
